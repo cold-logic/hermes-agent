@@ -11,6 +11,56 @@ encountered, fork-specific changes verified, and deployment impact.
 
 ---
 ---
+## 2026-12-03 — sync to upstream `7b9f91ec`; clean 3-way merge across 18,089 commits
+
+- **Merge commit**: `990c2152d84d5d1b94c351c28e6ea2f57ec18754` — "Merge upstream/main into fork (2026-12-03 sync)"
+- **Upstream HEAD**: `okuxyvvm 7b9f91ec` — "plugin-catalog: add openshell (#163682)"
+- **Upstream release**: **`v0.23.6`** (+ `rc.5-v0.23.6`, daily `canary.<timestamp>-v<ver>` tags — note the new canary naming, was `v<ver>+canary.<date>`); `pyproject.toml` version still `0.0.0` → `v2026.9.24` (`0.21.5`) remains the install-stamp base.
+- **Commits merged**: 18,089 (behind 18,089 → 0; ahead 36 → 37 with the merge) — largest drift to date, ~26 days of upstream firehose
+- **GHCR digest**: `sha256:bde207447a2582fe7044ae88f32412fd471f0b31f8dfe1827c019888fc7598c9`
+  (locally built `hermes-agent-fork-test` `3fa34bd0`, tagged + pushed)
+- **Running version**: `v0.21.5+39906 (2026.9.24) · upstream 990c2152`
+- **Pushed**: `git push origin main` → `7f0d2755a8..990c2152d8`
+
+### Conflicts
+
+**Zero**: clean 3-way merge across 7,623 added files, 6,987 modified files, and
+1,131 removed files. `jj resolve --list` empty. Merge-vs-upstream diff is strictly
+the 9-file fork payload (`.github/workflows/docker-publish-fork.yml`,
+`CHANGELOG.md`, `cron/lifecycle_guard.py`, `hermes_cli/kanban{,_db,_db_workspace,_parser,_swarm}.py`,
+`hermes_cli/service_manager.py`; +1,604/−6).
+
+### Fork-specific changes verified surviving
+
+- jj workspace kind (`VALID_WORKSPACE_KINDS` includes `"jj"`, `kanban_db.py:117`) ✓
+- `HERMES_HOME_MODE=0710` in `service_manager.py` (:517) ✓
+- lifecycle_guard `_DATA_EXTENSIONS` (:311, 12 extensions) ✓
+- GHCR publishing workflow (`.github/workflows/docker-publish-fork.yml`) ✓
+- Upstream auth reset (`status_cleared_ids` in `agent/credential_pool_admin.py:35,:58`) ✓
+- All `_JJ_CANDIDATES` lists keep `/usr/local/bin/jj` first
+  (`kanban_db_workspace.py:472,:1092`; `kanban.py:523,:1439,:1596,:1737` + `_JJ2` :565) ✓
+- CLI verbs `jj-status`/`jj-integrate`/`jj-test` registered (`kanban.py:1920`) ✓
+- install-stamp regenerated on disk to `0.21.5+39906` (gitignored, not committed) ✓
+- `fork-internals.md` symbol map unchanged — `resolve_workspace` (:1035),
+  `_cleanup_workspace` (:429), `_jj_notify` (:354) all still in
+  `kanban_db_workspace.py` ✓
+
+### Deployment impact (this pass)
+
+- Pin bumps: tailscale/node/ollama index digests, nmem 0.10.122 → 0.10.128,
+  mise 2026.11.3 → 2026.12.2, agy 1.5.2 → 1.5.23, devin 3000.11.239 →
+  3000.16.16, gh 2.103.3 → 2.106.0, nub 0.10.0 → 0.11.3, tmux 3.7c → 3.8,
+  zellij 0.45.1 → 0.46.1. jj 0.48.0 deferred (mise registry lag).
+- **Upstream schema migration**: `state.db` gained `resumable_subagents` — needed
+  a post-deploy `hermes gateway restart` for the owning gateway to migrate it.
+- **Upstream PM now prints `install out of sync (pnpm)`** on CLI launches — its
+  managed-products check doesn't see the Docker lane's corepack-baked pnpm;
+  cosmetic, tracked in the deployment backlog.
+- Zulip + Mattermost adapters fail at connect — neither server container exists
+  on the host right now (environmental, predates this pass).
+- Containers recreated: `hermes`, `nowledge-mem`, `ollama`.
+
+---
 ## 2026-11-07 — sync to upstream `cf7003f3`; clean 3-way merge across 2,185 commits
 
 - **Merge commit**: `8f5d8c4a09c92ecbfe5834b4457a964993992216` — "Merge upstream/main into fork (2026-11-07 sync)"
