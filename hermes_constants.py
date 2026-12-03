@@ -751,6 +751,19 @@ def secure_parent_dir(path: Path) -> None:
             "normally stored under the hermes home directory instead.", parent, _INSTALL_ROOT,
         )
         return
+    # A file parked at the home root (e.g. <home>/auth.json) makes *parent* the Hermes home
+    # itself — a shared-mount deployment opens that dir to sibling UIDs/services
+    # (split-UID gateways, companion daemons traversing via group), and a flat 0700 closes it
+    # back off, which is the production-lockout class. Mirror apply_secure_dir_policy: the
+    # operator's explicit HERMES_HOME_MODE owns the mode; a container/skip leaves the mount's
+    # inherited modes alone. Subdir parents still tighten to 0700 as before.
+    if parent == get_hermes_home().resolve():
+        if mode := os.environ.get("HERMES_HOME_MODE", "").strip():
+            with contextlib.suppress(OSError, ValueError):
+                os.chmod(parent, int(mode, 8))
+            return
+        if _container_or_chmod_skipped():
+            return
     with contextlib.suppress(OSError):
         os.chmod(parent, 0o700)
 
