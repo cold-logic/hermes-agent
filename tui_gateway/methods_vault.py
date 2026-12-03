@@ -85,6 +85,7 @@ def _(rid, params: dict) -> dict:
     from agent.vault_backends.base import external_backend_classes
     from agent.vault_backends.unlock import lock
     from hermes_cli.config import _ensure_dict, load_config, save_config
+    from hermes_cli.config_backend import refuse_ignored_write
 
     name = str(params.get("name") or "")
     if name not in {cls.name for cls in external_backend_classes()}:
@@ -97,6 +98,7 @@ def _(rid, params: dict) -> dict:
     else:
         section["enabled"] = False
     if not enabled:
+        refuse_ignored_write()  # before the lock, which the refused save would not undo
         lock(name)
     save_config(cfg)
     return _ok(rid, {"name": name, "enabled": enabled})
@@ -227,5 +229,8 @@ def _(rid, params: dict) -> dict:
 def register(server) -> None:
     """Bind this module's handlers onto ``server``'s globals and registry."""
     _registry.install(server)
-    # Each fill round-trips page scripts through the renderer: keep it off the request reader.
-    server._LONG_HANDLERS = server._LONG_HANDLERS | {"vault.preview.fill"}
+    # ``vault.preview.fill`` round-trips page scripts through the renderer; ``vault.list`` can now
+    # prepare the real-profile snapshot and launch Chrome (up to ~30 s) the first time the browser
+    # login source is listed. Both must run on the RPC pool, never the socket's ordered request
+    # reader, or they hold later requests — Stop included — behind that work.
+    server._LONG_HANDLERS = server._LONG_HANDLERS | {"vault.preview.fill", "vault.list"}
