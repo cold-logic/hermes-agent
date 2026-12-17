@@ -10,6 +10,110 @@ Each entry records the date, merge commit, upstream sync point, conflicts
 encountered, fork-specific changes verified, and deployment impact.
 
 ---
+## 2026-12-17 — sync to upstream `54a7413f`; zero textual conflicts, semantic jj repair validated
+
+- **Merge commit**: `6f14c47eefc90dc3aef35b30a89e12c199faab3a` — "Merge upstream/main into fork (2026-12-17 sync)"
+- **Upstream HEAD**: `54a7413f1de6116312cabcdc7dadaa5a7261768f` — "fix(desktop): drag an agent's New chat into a split (HADESK-418) (#168665)"
+- **Upstream release**: **`v1.0.6`** (plus `canary.<timestamp>-v1.0.6` tags); unlike the v0.23 line, `pyproject.toml` now carries real version `1.0.6`, so `v1.0.6` is the install-stamp base.
+- **Commits merged**: 9,213 since the previously pushed fork `17941c47` (including a 172-commit same-day second hop); behind `9,213 → 0`, fork payload 42 commits ahead after the merge.
+- **GHCR digest**: `sha256:928e3dcbc169e2d3ae5ca078b9ec8a930f3b3675fdc8612cd0f8765460c971d0`
+  (locally built `hermes-agent-fork-test` / local GHCR tag `3746d6732f61`, pushed)
+- **Running version**: `v1.0.6+354.g6f14c47 (2026.9.24) · upstream 6f14c47e`
+- **Pushed**: `jj git push --bookmark main`; `git ls-remote origin refs/heads/main` confirmed `6f14c47eefc90dc3aef35b30a89e12c199faab3a`
+
+### Conflicts
+
+**Zero textual conflicts** (`jj resolve --list` empty). The pre-existing conflicted
+jj `main` bookmark was deliberately resolved with `jj bookmark set main -r @` after
+validation; that was a ref conflict left by the in-progress sync, not a content
+conflict.
+
+The merge was nevertheless **semantically** broken in its first form. The merge
+commit carries these repairs, all validated before push:
+
+1. Upstream's `resolve_workspace()` refactor now falls through correctly for
+   scratch/dir workspaces instead of raising `unknown workspace_kind: scratch`.
+2. Removed a jj-branch-local `import shutil` that shadowed the module and turned
+   best-effort scratch cleanup into `UnboundLocalError`.
+3. Corrected jj templates to double-quoted `\n` strings; single-quoted jj strings
+   emitted literal backslash-`n`, broke bookmark/change-id parsing, and silently
+   fell back to `root()` workspaces.
+4. Workspace creation reconciles behind or divergent `integration` with trunk
+   before selecting the agent base.
+5. Cleanup and manual `jj-integrate` now enumerate the whole `<base>..<agent-tip>`
+   branch, squash intermediate commits into the tip oldest-first with
+   `--use-destination-message`, and stop hard if any squash fails instead of
+   rebasing only the tip and orphaning earlier work.
+6. Empty final working-copy commits no longer drop earlier non-empty branch work;
+   empty branches are skipped.
+7. Conflict rebases park on `conflicts/<task_id>` and leave `integration` unchanged;
+   manual integration is idempotent for changes already under `::integration`.
+8. jj maintenance verbs were updated for current upstream APIs/path shapes
+   (`connect_closing`, `promote_task(..., actor=...)`, post-dispatch
+   `<repo>-jj-<task>` workspaces).
+9. Lifecycle-guard data-file handling is contextual: data files merely read as
+   data are not interpreted as shell, while executing them, stalled/crashed
+   readers, oversized executed files, and live SQLite files still fail closed.
+
+### Fork-specific changes verified surviving
+
+`jj diff --from main@upstream --to main --name-only` is exactly the 12-file fork
+payload/test surface (`+2,084/-16`):
+
+```
+.github/workflows/docker-publish-fork.yml
+CHANGELOG.md
+cron/lifecycle_guard.py
+hermes_cli/kanban.py
+hermes_cli/kanban_db.py
+hermes_cli/kanban_db_workspace.py
+hermes_cli/kanban_parser.py
+hermes_cli/kanban_swarm.py
+hermes_cli/service_manager.py
+hermes_constants.py
+tests/cron/test_lifecycle_guard_interpreter_mentions.py
+tests/hermes_cli/test_kanban_jj_workspace.py
+```
+
+- jj workspace kind (`VALID_WORKSPACE_KINDS` includes `"jj"`) ✓
+- `HERMES_HOME_MODE=0710` in `service_manager.py` ✓
+- lifecycle_guard `_DATA_EXTENSIONS` semantics preserved with fail-closed execution paths ✓
+- GHCR publishing workflow ✓
+- `/usr/local/bin/jj` remains first in the jj binary candidates ✓
+- CLI verbs `jj-status` / `jj-integrate` / `jj-test` registered and smoke-tested ✓
+- install-stamp generated for the pushed merge: commit `6f14c47eefc90dc3aef35b30a89e12c199faab3a`, branch `main`, baseVersion `1.0.6`, displayVersion `1.0.6+354.g6f14c47`, distance `354`, source `local`, distribution `docker`, dirty `false` ✓
+
+### Validation evidence
+
+- Canonical affected-area suite: **387 passed, 0 failed, 4 skipped** across 19
+  kanban/lifecycle/service/constants files; skips were macOS/Windows-only.
+- jj workspace regression file: **10 passed**.
+- Targeted `ruff check` / `ty check` and Python compilation passed.
+- Real jj 0.48 smokes passed for behind-only fast-forward, divergent integration
+  rebase, normal cleanup, multi-commit squash preservation, empty final
+  working-copy commit preservation, conflict parking, manual multi-commit
+  `jj-integrate`, `jj-status`, and enhanced `kanban show`.
+- Remaining validation gap: committed tests still use subprocess fakes for most
+  jj behavior; the full five-minute `jj-test` agent task was not run in this pass.
+
+### Deployment impact (this pass)
+
+- Pin bumps: node/ollama/chromedp index digests, nmem `0.10.128 → 0.10.141`,
+  mise `2026.12.2 → 2026.12.11`, agy `1.5.23 → 1.6.0`, devin
+  `3000.16.16 → 3000.17.20`, gh `2.106.0 → 2.108.0`, nub `0.11.3 → 0.11.4`,
+  deno `2.9.8 → 2.9.9`, jj `0.47.1 → 0.48.0`, tmux `3.8 → 3.8a`,
+  corepack `0.36.0 → 0.37.0`, Pingap `0.16.1 → 0.17.0`.
+- Deployment image `hermes-hermes:latest` `39060aa9bbaf`; containers recreated:
+  `hermes`, `nowledge-mem`, `ollama`, `browser`.
+- Runtime verification passed: all four containers healthy/running; s6 + Overmind
+  healthy; gateway serving webhook, fluxer, api_server, telegram, discord;
+  `hermes kanban jj-status` exits cleanly.
+- The previous cosmetic PM `install out of sync (pnpm)` warning no longer appears
+  on CLI launches in this image.
+- Root-owned plugin tree still blocks unused upstream default-plugin auto-installs
+  (documented deployment drift); zulip/mattermost remain explicitly disabled.
+
+---
 ---
 ## 2026-12-03 — sync to upstream `7b9f91ec`; clean 3-way merge across 18,089 commits
 
