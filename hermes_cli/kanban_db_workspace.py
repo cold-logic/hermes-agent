@@ -389,7 +389,7 @@ def _jj_notify(
             note += f"\n{stat_text}"
 
         # Append to the task result so it surfaces in notifications.
-        with write_txn(conn):
+        with _kb.write_txn(conn):
             conn.execute(
                 "UPDATE tasks SET result = COALESCE(result || '\n\n', '') || ? WHERE id = ?",
                 (note, task_id),
@@ -1105,6 +1105,7 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
         # stack onto main before creating the workspace so agents always start
         # from a fresh base. Threshold: auto-advance at ≥1 commit ahead;
         # warn (but don't block) if the rebase itself fails.
+        _existing_bm: set[str] = set()
         try:
             _bm_result = subprocess.run(
                 [_jj_bin, "--no-pager", "bookmark", "list", "--all-remotes",
@@ -1173,11 +1174,20 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
         except Exception:
             pass  # auto-advance is best-effort — never block dispatch
 
+        if "integration" in _existing_bm:
+            base_rev = "integration"
+        elif "main" in _existing_bm:
+            base_rev = "main"
+        elif "master" in _existing_bm:
+            base_rev = "master"
+        else:
+            base_rev = "root()"
+
         ws_name = f"{main_repo.name}-jj-{task.id}"
         ws_path = main_repo.parent / ws_name
         if not ws_path.is_dir():
             result = subprocess.run(
-                [_jj_bin, "workspace", "add", str(ws_path)],
+                [_jj_bin, "workspace", "add", "-r", base_rev, str(ws_path)],
                 cwd=str(main_repo),
                 capture_output=True, text=True, timeout=30,
             )
