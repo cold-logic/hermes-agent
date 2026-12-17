@@ -141,6 +141,15 @@ def test_shell_code_reached_from_interpreter_code_keeps_run_checks(tmp_path):
     assert scan_gateway_lifecycle(command, cwd=str(tmp_path), gateway_pid=pid)[0] is True
 
 
+def test_lifecycle_text_inside_data_file_is_not_shell_when_only_read(tmp_path):
+    """A data file may quote lifecycle actions; executing that file is still scanned."""
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text('{"action":"hermes gateway restart"}\n', encoding="utf-8")
+    script = _script(tmp_path / "report.py", f'open("{ledger}").read()\n')
+    assert scan_gateway_lifecycle(str(script)) == (False, None)
+    assert scan_gateway_lifecycle(f"bash {ledger}") == (True, None)
+
+
 def test_data_files_interpreter_code_reads_are_not_run_as_shell(tmp_path):
     # A file list python reads is data: an oversized path listed in it is nothing to scan. An
     # executable shell helper without a shebang that the script hands off to is still a run.

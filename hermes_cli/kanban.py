@@ -83,6 +83,20 @@ def _parse_workspace_flag(value: Optional[str]) -> tuple[Optional[str], Optional
                                      "worktree:<path>, dir:<path>, or jj:<path>")
 
 
+def _jj_main_repo_path(workspace_path: str, task_id: str) -> Path:
+    """Recover the main jj repo from either form ``workspace_path`` can hold.
+
+    Creation stores the main repo path; dispatch rewrites the column to the
+    task workspace sibling. jj maintenance verbs accept both so they still
+    work for running, completed, and manually repaired tasks.
+    """
+    path = Path(workspace_path).expanduser()
+    suffix = f"-jj-{task_id}"
+    if path.name.endswith(suffix):
+        return path.parent / path.name[:-len(suffix)]
+    return path
+
+
 def _parse_branch_flag(value: Optional[str]) -> Optional[str]:
     """Normalize an optional branch name from ``kanban create --branch``."""
     if value is None:
@@ -530,14 +544,14 @@ def _cmd_show(args: argparse.Namespace) -> int:
                 if _Path(_c).exists():
                     _jj_bin = _c
                     break
-            _main_repo = _Path(task.workspace_path)
+            _main_repo = _jj_main_repo_path(task.workspace_path, task.id)
             # Look for the commit on the integration or conflicts bookmark
             # that matches this task id.
             for _rev in (f"conflicts/{task.id}", "integration"):
                 _desc_r = _sp.run(
                     [_jj_bin, "--no-pager", "log", "--no-graph",
                      "-r", _rev,
-                     "-T", f"description ++ '\\n'"],
+                     "-T", 'description ++ "\\n"'],
                     cwd=str(_main_repo),
                     capture_output=True, text=True, timeout=5,
                 )
@@ -564,17 +578,12 @@ def _cmd_show(args: argparse.Namespace) -> int:
             # See jj-version-resolution note above: prefer the image-baked PATH jj.
             _JJ2 = ["/usr/local/bin/jj", "/opt/data/home/.cargo/bin/jj", "/root/.cargo/bin/jj"]
             _jj2 = next((_c for _c in _JJ2 if _Path2(_c).exists()), "jj")
-            _main2 = _Path2(task.workspace_path)
-            # Walk up if workspace_path is the jj workspace dir, not the main repo
-            if not (_main2 / ".jj" / "repo").is_dir():
-                _ws_name2 = _main2.name
-                _main2 = _main2.parent / _main2.name.replace(f"-jj-{task.id}", "")
-            else:
-                _ws_name2 = f"{_main2.name}-jj-{task.id}"
+            _main2 = _jj_main_repo_path(task.workspace_path, task.id)
+            _ws_name2 = f"{_main2.name}-jj-{task.id}"
             if _main2.is_dir() and (_main2 / ".jj" / "repo").is_dir():
                 _op_r = _sp2.run(
                     [_jj2, "--no-pager", "op", "log", "--no-graph",
-                     "-T", 'id.short(8) ++ " " ++ description.first_line() ++ "\n"'],
+                     "-T", 'id.short(8) ++ " " ++ description.first_line() ++ "\\n"'],
                     cwd=str(_main2), capture_output=True, text=True, timeout=10,
                 )
                 if _op_r.returncode == 0:
@@ -1460,7 +1469,7 @@ def _cmd_jj_test(args: argparse.Namespace) -> int:
         return _fail(f"not a jj repo: {repo}")
 
     _bm_r = _sp.run(
-        [_jj, "--no-pager", "bookmark", "list", "-T", "name ++ '\\n'"],
+        [_jj, "--no-pager", "bookmark", "list", "-T", 'name ++ "\\n"'],
         cwd=str(repo), capture_output=True, text=True, timeout=10,
     )
     existing_bms = set(_bm_r.stdout.strip().splitlines())
@@ -1468,7 +1477,7 @@ def _cmd_jj_test(args: argparse.Namespace) -> int:
     if "integration" in existing_bms:
         _int_r = _sp.run(
             [_jj, "--no-pager", "log", "--no-graph", "-r", "integration",
-             "-T", "change_id ++ '\\n'"],
+             "-T", 'change_id ++ "\\n"'],
             cwd=str(repo), capture_output=True, text=True, timeout=10,
         )
         integration_before = _int_r.stdout.strip().splitlines()[0].strip() if _int_r.returncode == 0 else None
@@ -1486,7 +1495,7 @@ def _cmd_jj_test(args: argparse.Namespace) -> int:
         "The comment should read: `# jj-test: pipeline verification`. "
         "Make exactly one file change. Do not create new files."
     )
-    with kb.connect_closing() as conn:
+    with kbc.connect_closing() as conn:
         task_id = kb.create_task(
             conn,
             title=test_title,
@@ -1499,16 +1508,23 @@ def _cmd_jj_test(args: argparse.Namespace) -> int:
     print(f"jj-test: created task {task_id}")
 
     # --- Dispatch ---
-    with kb.connect_closing() as conn:
-        kb.promote_task(conn, task_id)
-    print(f"jj-test: promoted to ready, waiting for dispatch...")
+    with kbc.connect_closing() as conn:
+        created = kb.get_task(conn, task_id)
+        if created is not None and created.status in ("todo", "blocked"):
+            promoted, promote_error = kb.promote_task(conn, task_id, actor="jj-test")
+            if not promoted:
+                return _fail(f"could not promote smoke task: {promote_error or 'unknown reason'}")
+        elif created is None or created.status != "ready":
+            state = "missing" if created is None else repr(created.status)
+            return _fail(f"smoke task is not dispatchable after creation: {state}")
+    print("jj-test: task is ready, waiting for dispatch...")
 
     # --- Poll for completion ---
     deadline = _time.time() + timeout_secs
     last_status = None
     while _time.time() < deadline:
         _time.sleep(10)
-        with kb.connect_closing() as conn:
+        with kbc.connect_closing() as conn:
             task = kb.get_task(conn, task_id)
         if task is None:
             return _fail("task disappeared from database")
@@ -1522,12 +1538,12 @@ def _cmd_jj_test(args: argparse.Namespace) -> int:
     else:
         return _fail(f"timed out after {timeout_secs}s — task is {task.status!r}")
 
-    print(f"jj-test: task completed")
+    print("jj-test: task completed")
 
     # --- Verify integration bookmark advanced ---
     _int_r2 = _sp.run(
         [_jj, "--no-pager", "log", "--no-graph", "-r", "integration",
-         "-T", "change_id ++ '\\n'"],
+         "-T", 'change_id ++ "\\n"'],
         cwd=str(repo), capture_output=True, text=True, timeout=10,
     )
     integration_after = _int_r2.stdout.strip().splitlines()[0].strip() if _int_r2.returncode == 0 else None
@@ -1537,11 +1553,12 @@ def _cmd_jj_test(args: argparse.Namespace) -> int:
     if integration_after == integration_before:
         # May have landed on a conflict bookmark instead
         conflict_bm = f"conflicts/{task_id}"
-        _sp.run(
-            [_jj, "--no-pager", "bookmark", "list", "-T", "name ++ '\\n'"],
+        _conflict_list = _sp.run(
+            [_jj, "--no-pager", "bookmark", "list", "-T", 'name ++ "\\n"'],
             cwd=str(repo), capture_output=True, text=True, timeout=10,
         )
-        if conflict_bm in existing_bms:
+        current_bookmarks = set(_conflict_list.stdout.strip().splitlines())
+        if conflict_bm in current_bookmarks:
             return _fail(f"rebase produced a conflict — see bookmark {conflict_bm}")
         return _fail("integration bookmark did not advance after task completion")
 
@@ -1555,13 +1572,13 @@ def _cmd_jj_test(args: argparse.Namespace) -> int:
     if _stat_r.returncode != 0 or not _stat_r.stdout.strip():
         return _fail("diff --stat on integration is empty — agent made no changes")
 
-    print(f"jj-test: diff stat:")
+    print("jj-test: diff stat:")
     for line in _stat_r.stdout.strip().splitlines():
         print(f"  {line}")
 
     # --- Cleanup ---
     if not no_cleanup:
-        with kb.connect_closing() as conn:
+        with kbc.connect_closing() as conn:
             kb.archive_task(conn, task_id)
         print(f"jj-test: archived task {task_id}")
 
@@ -1580,7 +1597,7 @@ def _cmd_jj_integrate(args: argparse.Namespace) -> int:
     task_id: str = args.task_id
     force: bool = getattr(args, "force", False)
 
-    with kb.connect_closing() as conn:
+    with kbc.connect_closing() as conn:
         task = kb.get_task(conn, task_id)
         if task is None:
             print(f"no such task: {task_id}", file=sys.stderr)
@@ -1608,7 +1625,7 @@ def _cmd_jj_integrate(args: argparse.Namespace) -> int:
             _jj_bin = _c
             break
 
-    main_repo = _Path(task.workspace_path)
+    main_repo = _jj_main_repo_path(task.workspace_path, task_id)
     ws_name = f"{main_repo.name}-jj-{task_id}"
 
     if not main_repo.is_dir() or not (main_repo / ".jj" / "repo").is_dir():
@@ -1622,7 +1639,7 @@ def _cmd_jj_integrate(args: argparse.Namespace) -> int:
     _rev_result = _sp.run(
         [_jj_bin, "--no-pager", "log", "--no-graph",
          "-r", f"{ws_name}@",
-         "-T", "change_id ++ '\\n'"],
+         "-T", 'change_id ++ "\\n"'],
         cwd=str(main_repo), capture_output=True, text=True, timeout=10,
     )
     if _rev_result.returncode == 0 and _rev_result.stdout.strip():
@@ -1632,7 +1649,7 @@ def _cmd_jj_integrate(args: argparse.Namespace) -> int:
         _desc_r = _sp.run(
             [_jj_bin, "--no-pager", "log", "--no-graph",
              "-r", f"description(glob:\"*({task_id}*\")",
-             "-T", "change_id ++ '\\n'"],
+             "-T", 'change_id ++ "\\n"'],
             cwd=str(main_repo), capture_output=True, text=True, timeout=10,
         )
         if _desc_r.returncode == 0 and _desc_r.stdout.strip():
@@ -1648,20 +1665,10 @@ def _cmd_jj_integrate(args: argparse.Namespace) -> int:
 
     print(f"Found commit: {agent_change_id[:8]} for task {task_id}")
 
-    # Check empty.
-    _empty_r = _sp.run(
-        [_jj_bin, "--no-pager", "log", "--no-graph",
-         "-r", f"empty() & {agent_change_id}", "-T", "'empty'"],
-        cwd=str(main_repo), capture_output=True, text=True, timeout=10,
-    )
-    if _empty_r.stdout.strip():
-        print("Commit is empty — nothing to integrate.")
-        return 0
-
     # Find base bookmark.
     _bm_r = _sp.run(
         [_jj_bin, "--no-pager", "bookmark", "list", "--all-remotes",
-         "-T", "name ++ '\\n'"],
+         "-T", 'name ++ "\\n"'],
         cwd=str(main_repo), capture_output=True, text=True, timeout=10,
     )
     existing_bm = set(_bm_r.stdout.strip().splitlines())
@@ -1686,6 +1693,67 @@ def _cmd_jj_integrate(args: argparse.Namespace) -> int:
     else:
         base_rev = "root()"
 
+    if "integration" in existing_bm:
+        _already_r = _sp.run(
+            [_jj_bin, "--no-pager", "log", "--no-graph",
+             "-r", f"::integration & {agent_change_id}",
+             "-T", 'change_id ++ "\\n"'],
+            cwd=str(main_repo), capture_output=True, text=True, timeout=10,
+        )
+        if _already_r.returncode == 0 and _already_r.stdout.strip():
+            print(f"Already integrated: {agent_change_id[:8]} is on the integration bookmark")
+            return 0
+
+    # Inspect and fold the whole task branch, not only its tip. A recovered
+    # multi-commit workspace must keep the same one-commit integration contract
+    # as automatic cleanup; rebasing only the tip would orphan earlier work.
+    _branch_r = _sp.run(
+        [_jj_bin, "--no-pager", "log", "--no-graph",
+         "-r", f"{base_rev}..{agent_change_id}",
+         "-T", 'change_id ++ " " ++ empty ++ "\\n"'],
+        cwd=str(main_repo), capture_output=True, text=True, timeout=10,
+    )
+    branch_entries: list[tuple[str, bool]] = []
+    for _line in _branch_r.stdout.strip().splitlines():
+        _cid, sep, _empty_text = _line.rpartition(" ")
+        if sep and _cid:
+            branch_entries.append((_cid.strip(), _empty_text.strip() == "true"))
+    if _branch_r.returncode != 0 or not branch_entries:
+        print(
+            f"could not inspect workspace branch for {agent_change_id[:8]}: "
+            f"{_branch_r.stderr.strip() or 'no commits found'}",
+            file=sys.stderr,
+        )
+        return 1
+    if not any(not _is_empty for _cid, _is_empty in branch_entries):
+        print("Workspace branch is empty — nothing to integrate.")
+        return 0
+
+    commit_msg = f"{task.title or 'agent work'} ({task_id})"
+    _sp.run(
+        [_jj_bin, "--no-pager", "describe", "-r", agent_change_id, "-m", commit_msg],
+        cwd=str(main_repo), capture_output=True, text=True, timeout=10,
+    )
+    intermediates = [
+        _cid for _cid, _empty in reversed(branch_entries)
+        if _cid != agent_change_id
+    ]
+    for _cid in intermediates:
+        _squash_r = _sp.run(
+            [_jj_bin, "squash", "--from", _cid, "--into", agent_change_id,
+             "--use-destination-message"],
+            cwd=str(main_repo), capture_output=True, text=True, timeout=30,
+        )
+        if _squash_r.returncode != 0:
+            print(
+                f"Squash failed for intermediate commit {_cid[:8]}; refusing to rebase "
+                f"a tip that would orphan work:\n{_squash_r.stderr.strip()}",
+                file=sys.stderr,
+            )
+            return 1
+    if intermediates:
+        print(f"Squashed {len(intermediates)} intermediate commit(s) into {agent_change_id[:8]}")
+
     print(f"Rebasing {agent_change_id[:8]} onto {base_rev} ...")
     _rebase_r = _sp.run(
         [_jj_bin, "rebase", "-r", agent_change_id, "-d", base_rev],
@@ -1698,7 +1766,7 @@ def _cmd_jj_integrate(args: argparse.Namespace) -> int:
     # Check for conflicts.
     _conf_r = _sp.run(
         [_jj_bin, "--no-pager", "log", "--no-graph",
-         "-r", agent_change_id, "-T", "conflict ++ '\\n'"],
+         "-r", agent_change_id, "-T", 'conflict ++ "\\n"'],
         cwd=str(main_repo), capture_output=True, text=True, timeout=10,
     )
     has_conflict = _conf_r.stdout.strip() == "true"
@@ -1756,7 +1824,7 @@ def _cmd_jj_status(args: argparse.Namespace) -> int:
     repo_filter = getattr(args, "repo", None)
     as_json = getattr(args, "json", False)
 
-    with kb.connect_closing() as conn:
+    with kbc.connect_closing() as conn:
         # Fetch all jj tasks that are active or recently completed.
         rows = conn.execute(
             """
@@ -1781,7 +1849,12 @@ def _cmd_jj_status(args: argparse.Namespace) -> int:
     by_repo: dict[str, list] = defaultdict(list)
     for row in rows:
         wp = row["workspace_path"] or ""
-        by_repo[wp].append(row)
+        if wp:
+            main_path = _jj_main_repo_path(wp, row["id"])
+            repo_key = str(main_path)
+        else:
+            repo_key = ""
+        by_repo[repo_key].append(row)
 
     results = []
 
@@ -1797,7 +1870,7 @@ def _cmd_jj_status(args: argparse.Namespace) -> int:
         if main_repo and main_repo.is_dir() and (main_repo / ".jj" / "repo").is_dir():
             _bm_r = _sp.run(
                 [_jj_bin, "--no-pager", "bookmark", "list",
-                 "-T", "name ++ '\\n'"],
+                 "-T", 'name ++ "\\n"'],
                 cwd=str(main_repo), capture_output=True, text=True, timeout=10,
             )
             if _bm_r.returncode == 0:
@@ -1808,8 +1881,8 @@ def _cmd_jj_status(args: argparse.Namespace) -> int:
             if trunk and "integration" in bookmarks:
                 _ah_r = _sp.run(
                     [_jj_bin, "--no-pager", "log", "--no-graph",
-                     "-r", f"{trunk} ~ ancestors(integration)",
-                     "-T", "'x\\n'"],
+                     "-r", f"integration..{trunk}",
+                     "-T", '"x\\n"'],
                     cwd=str(main_repo), capture_output=True, text=True, timeout=10,
                 )
                 ahead_count = len(_ah_r.stdout.strip().splitlines()) if _ah_r.returncode == 0 else 0
@@ -1845,7 +1918,7 @@ def _cmd_jj_status(args: argparse.Namespace) -> int:
                 _int_r = _sp.run(
                     [_jj_bin, "--no-pager", "log", "--no-graph",
                      "-r", "integration",
-                     "-T", "description ++ '\\n'"],
+                     "-T", 'description ++ "\\n"'],
                     cwd=str(main_repo), capture_output=True, text=True, timeout=5,
                 )
                 if _int_r.returncode == 0 and row["id"] in _int_r.stdout:

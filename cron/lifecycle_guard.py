@@ -308,8 +308,10 @@ _PIPE_TO_INTERPRETER = re.compile(
 _WORKER_TIMEOUT_S = 5.0
 
 # Data files can legitimately contain gateway-action strings (ledgers,
-# handoffs, logs) but cannot be executed as shell scripts, so scanning them
-# as command text is pure false-positive surface.
+# handoffs, logs). When one is only read as data its bytes are not shell
+# source, so direct-scanning them as command text is pure false-positive
+# surface; references inside them are still walked, and executing the same
+# file remains subject to the normal scan/fail-closed contract.
 _DATA_EXTENSIONS = frozenset({
     ".jsonl", ".json", ".md", ".log", ".txt", ".csv",
     ".yaml", ".yml", ".toml", ".lock", ".out", ".err",
@@ -1407,11 +1409,6 @@ def _read_referenced_script_checked(
             return None, True, f"`{path}` {_READER_REASONS[script_reader.REASON_CLOUD]}"
         if has_live_connection(path):
             return None, True, f"`{path}` is a SQLite database open in this gateway process"
-        # Data files are not scripts; do not scan their content as command
-        # text (they may legitimately contain gateway-action strings).
-        resolved = _resolve_lenient(path)
-        if resolved.suffix.lower() in _DATA_EXTENSIONS:
-            return None, False, None
         # Avoid spawning a reader for missing paths or directories. The reader still checks its
         # actual descriptor: the path can change between here and open().
         try:
@@ -1575,6 +1572,7 @@ def _contains_unsafe_gateway_action(
     read_remote_script: Optional[_ReadRemoteScriptFn] = None, executed: bool = True,
     written: Optional[dict[Path, list[str]]] = None, charge: bool = True,
     gateway_pid: Optional[int] = None, soft_refs: bool = False, rescan: bool = False,
+    data_text: bool = False,
 ) -> bool:
     """``executed=False`` means *command* is the content of a file that is only MENTIONED in inert
     (masked) text: it is still scanned for a literal lifecycle command, but "could not scan" (budget,
@@ -1587,24 +1585,30 @@ def _contains_unsafe_gateway_action(
     substring of text already charged, so its first scan is free and any repeat is charged.
     ``soft_refs=True`` marks *command* as non-shell code (a node/python script): the paths it names
     are soft references. A soft reference that cannot be read (size, device, budget) is nothing to
-    scan, but a readable one that is shell text is checked as a run, PID check included."""
+    scan, but a readable one that is shell text is checked as a run, PID check included.
+    ``data_text=True`` marks a readable data-file soft reference (``.jsonl``, ``.md``, …): its
+    contents are walked for references but are not themselves interpreted as shell commands."""
     # Charge BEFORE _direct_lifecycle_scan: every scan in it tokenizes with shlex.
     if not budget.charge_text(command, written_body=not charge, rescan=rescan):
         return _budget_exhausted(budget, "text", depth) if executed else False
     # Before the PID check: a kill payload it rescans (`sh -c 'bash P'`) resolves P to its written body.
-    written = _collect_heredoc_written_scripts(command, cwd, written)
+    # Data text is not shell source, so heredoc-looking bytes inside it do not write scripts.
+    written = {} if written is None else written
+    if not data_text:
+        written = _collect_heredoc_written_scripts(command, cwd, written)
 
     def recurse(
         text: str, cwd: Optional[str], executed: bool, charge: bool = True, soft_refs: bool = False,
-        rescan: bool = False,
+        rescan: bool = False, data_text: bool = False,
     ) -> bool:
         return _contains_unsafe_gateway_action(
             text, cwd=cwd, depth=depth + 1, visited=visited, budget=budget,
             read_remote_script=read_remote_script, executed=executed, written=written,
             charge=charge, gateway_pid=gateway_pid, soft_refs=soft_refs, rescan=rescan,
+            data_text=data_text,
         )
 
-    if _direct_lifecycle_scan(command) or (
+    if (not data_text and _direct_lifecycle_scan(command)) or (
         executed and gateway_pid is not None
         and _targets_gateway_pid(command, gateway_pid, depth=depth, rescan=lambda text: recurse(text, cwd, True))
     ):
@@ -1621,11 +1625,12 @@ def _contains_unsafe_gateway_action(
     # mention (#113944).
     from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
 
-    walk_command = strip_inert_heredoc_bodies(command)
+    walk_command = command if data_text else strip_inert_heredoc_bodies(command)
 
-    for payload in _iter_shell_command_payloads(walk_command):
-        if recurse(payload, cwd, executed):
-            return True
+    if not data_text:
+        for payload in _iter_shell_command_payloads(walk_command):
+            if recurse(payload, cwd, executed):
+                return True
 
     # Paths named only inside a masked body are still READ: an interpreter body that hands
     # `/x/restart.sh` to os.system() executes it. Only the fail-closed verdicts (cloud placeholder,
@@ -1681,8 +1686,10 @@ def _contains_unsafe_gateway_action(
         run = candidate_executed or (soft and as_shell)
         if run and as_shell:
             visited[resolved] = _CHECKED_AS_SHELL
+        data_text = not run and resolved.suffix.lower() in _DATA_EXTENSIONS
         if recurse(script_text, _resolve_script_directory(str(resolved)) or cwd, run,
-                   rescan=rescan, soft_refs=(candidate_executed or soft) and not as_shell):
+                   rescan=rescan, soft_refs=(candidate_executed or soft) and not as_shell,
+                   data_text=data_text):
             return True
     return False
 

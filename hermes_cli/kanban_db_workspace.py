@@ -50,7 +50,7 @@ _ACTIVE_CHILDREN_SQL = (
     "LIMIT 1"
 )
 
-_WORKSPACE_ROW_SQL = "SELECT workspace_kind, workspace_path, branch_name FROM tasks WHERE id = ?"
+_WORKSPACE_ROW_SQL = "SELECT workspace_kind, workspace_path, branch_name, title FROM tasks WHERE id = ?"
 
 
 def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProcess:
@@ -456,7 +456,11 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
         if kind == "jj":
             if path:
                 wp = Path(path)
-                main_repo = wp.parent / wp.name.replace(f"-jj-{task_id}", "")
+                ws_suffix = f"-jj-{task_id}"
+                main_repo = (
+                    wp.parent / wp.name[:-len(ws_suffix)]
+                    if wp.name.endswith(ws_suffix) else wp
+                )
                 if main_repo.is_dir() and (main_repo / ".jj" / "repo").is_dir():
                     import subprocess
                     import logging as _logging
@@ -488,139 +492,163 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
                     _rev_result = subprocess.run(
                         [_jj_bin, "--no-pager", "log", "--no-graph",
                          "-r", f"{ws_name}@",
-                         "-T", "change_id ++ '\\n'"],
+                         "-T", 'change_id ++ "\\n"'],
                         cwd=str(main_repo),
                         capture_output=True, text=True, timeout=10,
                     )
                     agent_change_id = _rev_result.stdout.strip().splitlines()[0].strip() if _rev_result.returncode == 0 else ""
 
                     if agent_change_id:
-                        # Check if there's a non-empty commit to integrate
-                        _empty_result = subprocess.run(
-                            [_jj_bin, "--no-pager", "log", "--no-graph",
-                             "-r", f"empty() & {agent_change_id}",
-                             "-T", "'empty'"],
+                        # Find the integration bookmark, or fall back to main/master.
+                        _bm_result = subprocess.run(
+                            [_jj_bin, "--no-pager", "bookmark", "list",
+                             "--all-remotes", "-T", 'name ++ "\\n"'],
                             cwd=str(main_repo),
                             capture_output=True, text=True, timeout=10,
                         )
-                        is_empty = bool(_empty_result.stdout.strip())
+                        existing_bookmarks = set(_bm_result.stdout.strip().splitlines())
+                        if "integration" in existing_bookmarks:
+                            base_rev = "integration"
+                        elif "main" in existing_bookmarks:
+                            base_rev = "main"
+                        elif "master" in existing_bookmarks:
+                            base_rev = "master"
+                        else:
+                            base_rev = "root()"
 
-                        if not is_empty:
-                            # --- Commit hygiene: squash intermediate commits ---
-                            # Collapse all commits in the workspace that aren't
-                            # already the single agent tip into one clean commit,
-                            # so integration log stays one-commit-per-task.
-                            _ancestors_result = subprocess.run(
-                                [_jj_bin, "--no-pager", "log", "--no-graph",
-                                 "-r", f"{agent_change_id}:: ~ {agent_change_id}",
-                                 "-T", "change_id ++ '\\n'"],
+                        # Inspect the whole workspace branch, newest first. The tip alone is
+                        # not enough: agents that use `jj new` leave earlier commits carrying
+                        # part of the work, and rebasing only the tip would silently drop it.
+                        _branch_result = subprocess.run(
+                            [_jj_bin, "--no-pager", "log", "--no-graph",
+                             "-r", f"{base_rev}..{agent_change_id}",
+                             "-T", 'change_id ++ " " ++ empty ++ "\\n"'],
+                            cwd=str(main_repo),
+                            capture_output=True, text=True, timeout=10,
+                        )
+                        _branch_entries: list[tuple[str, bool]] = []
+                        for _line in _branch_result.stdout.strip().splitlines():
+                            _cid, sep, _empty_text = _line.rpartition(" ")
+                            if sep and _cid:
+                                _branch_entries.append((_cid.strip(), _empty_text.strip() == "true"))
+
+                        if _branch_result.returncode != 0 or not _branch_entries:
+                            _jj_log.warning(
+                                "jj cleanup: could not inspect workspace branch for %s: %s",
+                                agent_change_id[:8], _branch_result.stderr.strip() or "no commits found",
+                            )
+                        elif not any(not _is_empty for _cid, _is_empty in _branch_entries):
+                            _jj_log.info(
+                                "jj cleanup: skipping integration for %s — workspace branch is empty",
+                                agent_change_id[:8],
+                            )
+                        else:
+                            # Collapse every intermediate commit into the tip before rebasing.
+                            # jj log returns newest first; squash oldest first so each source is
+                            # still a straightforward ancestor of the accumulating tip.
+                            commit_msg = f"{row['title'] or 'agent work'} ({task_id})"
+                            subprocess.run(
+                                [_jj_bin, "--no-pager", "describe",
+                                 "-r", agent_change_id, "-m", commit_msg],
                                 cwd=str(main_repo),
                                 capture_output=True, text=True, timeout=10,
                             )
-                            # Only squash if there are intermediate commits below the tip
                             _intermediates = [
-                                l.strip() for l in _ancestors_result.stdout.strip().splitlines()
-                                if l.strip() and l.strip() != agent_change_id
+                                _cid for _cid, _empty in reversed(_branch_entries)
+                                if _cid != agent_change_id
                             ]
-                            if _intermediates:
-                                subprocess.run(
+                            _hygiene_ok = True
+                            for _cid in _intermediates:
+                                _squash_result = subprocess.run(
                                     [_jj_bin, "squash",
-                                     "--from", f"ancestors({agent_change_id}, 2)+",
-                                     "--into", agent_change_id],
+                                     "--from", _cid,
+                                     "--into", agent_change_id,
+                                     "--use-destination-message"],
                                     cwd=str(main_repo),
                                     capture_output=True, text=True, timeout=30,
                                 )
+                                if _squash_result.returncode != 0:
+                                    _hygiene_ok = False
+                                    _jj_log.warning(
+                                        "jj cleanup: could not squash %s into %s: %s",
+                                        _cid[:8], agent_change_id[:8], _squash_result.stderr.strip(),
+                                    )
+                                    break
+                            if _intermediates and _hygiene_ok:
                                 _jj_log.info(
                                     "jj cleanup: squashed %d intermediate commit(s) into %s",
                                     len(_intermediates), agent_change_id[:8],
                                 )
 
-                            # Find the integration bookmark, or fall back to main/master.
-                            _bm_result = subprocess.run(
-                                [_jj_bin, "--no-pager", "bookmark", "list",
-                                 "--all-remotes", "-T", "name ++ '\\n'"],
-                                cwd=str(main_repo),
-                                capture_output=True, text=True, timeout=10,
-                            )
-                            existing_bookmarks = set(_bm_result.stdout.strip().splitlines())
-                            if "integration" in existing_bookmarks:
-                                base_rev = "integration"
-                            elif "main" in existing_bookmarks:
-                                base_rev = "main"
-                            elif "master" in existing_bookmarks:
-                                base_rev = "master"
+                            # Rebase the accumulated agent commit onto the integration base. Never
+                            # do this when squash failed: `-r` moves only the tip, so advancing
+                            # anyway would drop every unsquashed intermediate commit's work.
+                            if not _hygiene_ok:
+                                pass
                             else:
-                                base_rev = "root()"
-
-                            # Rebase the agent's commit onto the integration base.
-                            _rebase_result = subprocess.run(
-                                [_jj_bin, "rebase",
-                                 "-r", agent_change_id,
-                                 "-d", base_rev],
-                                cwd=str(main_repo),
-                                capture_output=True, text=True, timeout=30,
-                            )
-                            if _rebase_result.returncode == 0:
-                                # Check whether the rebase introduced conflicts.
-                                _conflict_result = subprocess.run(
-                                    [_jj_bin, "--no-pager", "log", "--no-graph",
+                                _rebase_result = subprocess.run(
+                                    [_jj_bin, "rebase",
                                      "-r", agent_change_id,
-                                     "-T", "conflict ++ '\\n'"],
+                                     "-d", base_rev],
                                     cwd=str(main_repo),
-                                    capture_output=True, text=True, timeout=10,
+                                    capture_output=True, text=True, timeout=30,
                                 )
-                                has_conflict = _conflict_result.stdout.strip() == "true"
+                                if _rebase_result.returncode == 0:
+                                    # Check whether the rebase introduced conflicts.
+                                    _conflict_result = subprocess.run(
+                                        [_jj_bin, "--no-pager", "log", "--no-graph",
+                                         "-r", agent_change_id,
+                                         "-T", 'conflict ++ "\\n"'],
+                                        cwd=str(main_repo),
+                                        capture_output=True, text=True, timeout=10,
+                                    )
+                                    has_conflict = _conflict_result.stdout.strip() == "true"
 
-                                if has_conflict:
-                                    # Park on a per-task conflict bookmark instead of
-                                    # advancing integration — keeps integration clean.
-                                    conflict_bookmark = f"conflicts/{task_id}"
-                                    subprocess.run(
-                                        [_jj_bin, "bookmark", "set", conflict_bookmark,
-                                         "-r", agent_change_id],
-                                        cwd=str(main_repo),
-                                        capture_output=True, text=True, timeout=10,
-                                    )
-                                    _jj_log.warning(
-                                        "jj cleanup: rebase of %s onto %s produced conflicts "
-                                        "— parked on bookmark %s, integration bookmark unchanged",
-                                        agent_change_id[:8], base_rev, conflict_bookmark,
-                                    )
-                                    # Notify: conflict
-                                    _jj_notify(conn, task_id, agent_change_id,
-                                               outcome="conflict",
-                                               bookmark=conflict_bookmark,
-                                               main_repo=main_repo,
-                                               jj_bin=_jj_bin)
+                                    if has_conflict:
+                                        # Park on a per-task conflict bookmark instead of
+                                        # advancing integration — keeps integration clean.
+                                        conflict_bookmark = f"conflicts/{task_id}"
+                                        subprocess.run(
+                                            [_jj_bin, "bookmark", "set", conflict_bookmark,
+                                             "-r", agent_change_id],
+                                            cwd=str(main_repo),
+                                            capture_output=True, text=True, timeout=10,
+                                        )
+                                        _jj_log.warning(
+                                            "jj cleanup: rebase of %s onto %s produced conflicts "
+                                            "— parked on bookmark %s, integration bookmark unchanged",
+                                            agent_change_id[:8], base_rev, conflict_bookmark,
+                                        )
+                                        # Notify: conflict
+                                        _jj_notify(conn, task_id, agent_change_id,
+                                                   outcome="conflict",
+                                                   bookmark=conflict_bookmark,
+                                                   main_repo=main_repo,
+                                                   jj_bin=_jj_bin)
+                                    else:
+                                        # Clean rebase — advance (or create) the integration bookmark.
+                                        subprocess.run(
+                                            [_jj_bin, "bookmark", "set", "integration",
+                                             "-r", agent_change_id],
+                                            cwd=str(main_repo),
+                                            capture_output=True, text=True, timeout=10,
+                                        )
+                                        _jj_log.info(
+                                            "jj cleanup: integrated %s onto %s → integration bookmark",
+                                            agent_change_id[:8], base_rev,
+                                        )
+                                        # Notify: integrated
+                                        _jj_notify(conn, task_id, agent_change_id,
+                                                   outcome="integrated",
+                                                   bookmark="integration",
+                                                   main_repo=main_repo,
+                                                   jj_bin=_jj_bin)
                                 else:
-                                    # Clean rebase — advance (or create) the integration bookmark.
-                                    subprocess.run(
-                                        [_jj_bin, "bookmark", "set", "integration",
-                                         "-r", agent_change_id],
-                                        cwd=str(main_repo),
-                                        capture_output=True, text=True, timeout=10,
-                                    )
-                                    _jj_log.info(
-                                        "jj cleanup: integrated %s onto %s → integration bookmark",
+                                    _jj_log.warning(
+                                        "jj cleanup: rebase of %s onto %s failed: %s",
                                         agent_change_id[:8], base_rev,
+                                        _rebase_result.stderr.strip(),
                                     )
-                                    # Notify: integrated
-                                    _jj_notify(conn, task_id, agent_change_id,
-                                               outcome="integrated",
-                                               bookmark="integration",
-                                               main_repo=main_repo,
-                                               jj_bin=_jj_bin)
-                            else:
-                                _jj_log.warning(
-                                    "jj cleanup: rebase of %s onto %s failed: %s",
-                                    agent_change_id[:8], base_rev,
-                                    _rebase_result.stderr.strip(),
-                                )
-                        else:
-                            _jj_log.info(
-                                "jj cleanup: skipping integration for %s — commit is empty",
-                                agent_change_id[:8],
-                            )
 
                     # Forget the workspace (detaches @ so the repo is clean)
                     subprocess.run(
@@ -629,7 +657,6 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
                         capture_output=True, timeout=10,
                     )
                 if wp.is_dir():
-                    import shutil
                     shutil.rmtree(wp, ignore_errors=True)
             _try_cleanup_parent_workspaces(conn, task_id)
             return
@@ -1067,7 +1094,7 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
                 f"{task.workspace_path!r}; use an absolute path "
                 f"(relative paths are ambiguous against the dispatcher's CWD)"
             )
-    if kind == "jj":
+    elif kind == "jj":
         import subprocess
         import logging as _rw_log
         _log_rw = _rw_log.getLogger(__name__)
@@ -1109,7 +1136,7 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
         try:
             _bm_result = subprocess.run(
                 [_jj_bin, "--no-pager", "bookmark", "list", "--all-remotes",
-                 "-T", "name ++ '\\n'"],
+                 "-T", 'name ++ "\\n"'],
                 cwd=str(main_repo),
                 capture_output=True, text=True, timeout=10,
             )
@@ -1118,11 +1145,11 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
                 (b for b in ("main", "master") if b in _existing_bm), None
             )
             if _trunk and "integration" in _existing_bm:
-                # Count commits trunk has that integration stack doesn't
+                # Count commits trunk has that integration doesn't.
                 _ahead_result = subprocess.run(
                     [_jj_bin, "--no-pager", "log", "--no-graph",
-                     "-r", f"{_trunk} ~ ancestors(integration)",
-                     "-T", "'x\\n'"],
+                     "-r", f"integration..{_trunk}",
+                     "-T", '"x\\n"'],
                     cwd=str(main_repo),
                     capture_output=True, text=True, timeout=10,
                 )
@@ -1133,44 +1160,90 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
                 if _ahead_count > 0:
                     _log_rw.info(
                         "jj workspace: %s is %d commit(s) ahead of integration — "
-                        "auto-rebasing integration stack onto %s before dispatch (task %s)",
-                        _trunk, _ahead_count, _trunk, task.id,
+                        "auto-advancing integration before dispatch (task %s)",
+                        _trunk, _ahead_count, task.id,
                     )
-                    # Rebase the entire integration stack (excluding trunk) onto trunk.
-                    _adv_result = subprocess.run(
-                        [_jj_bin, "rebase",
-                         "-s", f"roots(integration:: ~ {_trunk}::)",
-                         "-d", _trunk],
+                    # Independent integration commits are the ancestors of the
+                    # integration bookmark that trunk does not already contain.
+                    _stack_revset = f"roots(::integration ~ ::{_trunk})"
+                    _stack_result = subprocess.run(
+                        [_jj_bin, "--no-pager", "log", "--no-graph",
+                         "-r", _stack_revset,
+                         "-T", 'change_id ++ "\\n"'],
                         cwd=str(main_repo),
-                        capture_output=True, text=True, timeout=60,
+                        capture_output=True, text=True, timeout=10,
                     )
-                    if _adv_result.returncode == 0:
-                        # Re-point integration bookmark to the new head of the stack.
-                        _head_result = subprocess.run(
-                            [_jj_bin, "--no-pager", "log", "--no-graph",
-                             "-r", "heads(integration::)",
-                             "-T", "change_id ++ '\\n'"],
+                    _stack_roots = (
+                        [line.strip() for line in _stack_result.stdout.strip().splitlines() if line.strip()]
+                        if _stack_result.returncode == 0 else []
+                    )
+                    if _stack_result.returncode != 0:
+                        _log_rw.warning(
+                            "jj workspace: cannot inspect integration stack for auto-advance: %s "
+                            "— proceeding with stale base (task %s)",
+                            _stack_result.stderr.strip()[:200], task.id,
+                        )
+                    elif not _stack_roots:
+                        # Behind-only integration has no commits of its own to
+                        # rebase; fast-forward the bookmark to trunk instead.
+                        _ff_result = subprocess.run(
+                            [_jj_bin, "bookmark", "set", "integration", "-r", _trunk],
                             cwd=str(main_repo),
                             capture_output=True, text=True, timeout=10,
                         )
-                        _new_head = _head_result.stdout.strip().splitlines()[0].strip() if _head_result.returncode == 0 else ""
-                        if _new_head:
-                            subprocess.run(
-                                [_jj_bin, "bookmark", "set", "integration",
-                                 "-r", _new_head],
-                                cwd=str(main_repo),
-                                capture_output=True, text=True, timeout=10,
+                        if _ff_result.returncode == 0:
+                            _log_rw.info(
+                                "jj workspace: integration fast-forwarded to %s (task %s)",
+                                _trunk, task.id,
                             )
-                        _log_rw.info(
-                            "jj workspace: integration stack rebased onto %s (task %s)",
-                            _trunk, task.id,
-                        )
+                        else:
+                            _log_rw.warning(
+                                "jj workspace: fast-forward of integration to %s failed: %s "
+                                "— proceeding with stale base (task %s)",
+                                _trunk, _ff_result.stderr.strip()[:200], task.id,
+                            )
                     else:
-                        _log_rw.warning(
-                            "jj workspace: auto-rebase of integration onto %s failed: %s "
-                            "— proceeding with stale base (task %s)",
-                            _trunk, _adv_result.stderr.strip()[:200], task.id,
+                        # Rebase the integration-only stack onto trunk. Change ids
+                        # survive the rebase, so re-pointing the bookmark at the
+                        # recorded integration change is deterministic even when
+                        # jj does not move the bookmark itself.
+                        _change_result = subprocess.run(
+                            [_jj_bin, "--no-pager", "log", "--no-graph",
+                             "-r", "integration",
+                             "-T", 'change_id ++ "\\n"'],
+                            cwd=str(main_repo),
+                            capture_output=True, text=True, timeout=10,
                         )
+                        _integration_change = (
+                            _change_result.stdout.strip().splitlines()[0].strip()
+                            if _change_result.returncode == 0 and _change_result.stdout.strip()
+                            else ""
+                        )
+                        _adv_result = subprocess.run(
+                            [_jj_bin, "rebase",
+                             "-s", _stack_revset,
+                             "-d", _trunk],
+                            cwd=str(main_repo),
+                            capture_output=True, text=True, timeout=60,
+                        )
+                        if _adv_result.returncode == 0:
+                            if _integration_change:
+                                subprocess.run(
+                                    [_jj_bin, "bookmark", "set", "integration",
+                                     "-r", _integration_change],
+                                    cwd=str(main_repo),
+                                    capture_output=True, text=True, timeout=10,
+                                )
+                            _log_rw.info(
+                                "jj workspace: integration stack rebased onto %s (task %s)",
+                                _trunk, task.id,
+                            )
+                        else:
+                            _log_rw.warning(
+                                "jj workspace: auto-rebase of integration onto %s failed: %s "
+                                "— proceeding with stale base (task %s)",
+                                _trunk, _adv_result.stderr.strip()[:200], task.id,
+                            )
         except Exception:
             pass  # auto-advance is best-effort — never block dispatch
 
