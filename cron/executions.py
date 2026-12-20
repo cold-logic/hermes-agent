@@ -31,6 +31,13 @@ logger = logging.getLogger(__name__)
 # home.
 EXECUTIONS_FILE: Optional[Path] = None
 MAX_TERMINAL_EXECUTIONS = 1000
+# Silent successes (status=completed, delivery_outcome='suppressed' — nothing was sent
+# anywhere) carry no payload and no incident signal, yet a high-frequency watch job
+# produces ~1,000 of them a day and the flat count cap below then evicts every
+# low-frequency job's delivered/failed history within hours. They age out on a clock
+# instead. 12h is 6x the maximum catch-up clamp (2h), so the ``scheduled_instant``
+# dedupe — which never looks beyond the catch-up window — cannot lose a row it needs.
+NOISE_RETENTION_HOURS = 12
 HANDOFF_ADOPTION_GRACE_SECONDS = 30.0
 # Floor for the live-owner stale-claim bound (#115692); see _live_owner_stale_after_seconds.
 LIVE_OWNER_STALE_CLAIM_FLOOR_SECONDS = 7200.0
@@ -241,6 +248,12 @@ def touch_execution_progress(execution_id: str) -> bool:
 
 
 def _prune_unlocked(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """DELETE FROM executions
+           WHERE status='completed' AND delivery_outcome='suppressed'
+             AND julianday(finished_at) < julianday('now') - (? / 24.0)""",
+        (NOISE_RETENTION_HOURS,),
+    )
     conn.execute(
         """DELETE FROM executions WHERE id IN (
              SELECT id FROM executions

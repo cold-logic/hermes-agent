@@ -514,3 +514,45 @@ def test_history_orders_by_instant_across_dst_fall_back(monkeypatch, tmp_path):
     ]
     page = executions.list_executions(job_id="dst-job", before_claimed_at=later["claimed_at"])
     assert [r["id"] for r in page] == [earlier["id"]]
+
+
+def test_silent_successes_age_out_but_delivery_and_failure_rows_survive(
+    monkeypatch, tmp_path
+):
+    """High-frequency silent jobs must not evict low-frequency valuable history:
+    completed+suppressed rows older than NOISE_RETENTION_HOURS prune on the clock,
+    while delivered/failed/recent rows are untouched."""
+    from datetime import datetime, timedelta, timezone
+
+    executions = _point_ledger(monkeypatch, tmp_path)
+
+    def finish_with_outcome(job, outcome):
+        rec = executions.create_execution(job, source="builtin")
+        executions.mark_execution_running(rec["id"])
+        return executions.finish_execution(rec["id"], success=True, delivery_outcome=outcome)
+
+    noise_old = finish_with_outcome("watch-job", "suppressed")
+    noise_recent = finish_with_outcome("watch-job", "suppressed")
+    delivered_old = finish_with_outcome("briefing-job", "delivered")
+
+    failed = executions.create_execution("flaky-job", source="builtin")
+    executions.mark_execution_running(failed["id"])
+    failed = executions.finish_execution(failed["id"], success=False, error="boom")
+
+    # Age everything but noise_recent past the noise retention floor.
+    old_instant = (datetime.now(timezone.utc) - timedelta(hours=executions.NOISE_RETENTION_HOURS + 1)).isoformat()
+    db = executions.EXECUTIONS_FILE
+    with sqlite3.connect(db) as conn:
+        for row in (noise_old, delivered_old, failed):
+            conn.execute("UPDATE executions SET finished_at=? WHERE id=?", (old_instant, row["id"]))
+
+    # Trigger the prune by finishing one more execution.
+    trigger = executions.create_execution("trigger-job", source="builtin")
+    executions.mark_execution_running(trigger["id"])
+    executions.finish_execution(trigger["id"], success=True, delivery_outcome="suppressed")
+
+    survivors = {r["id"] for r in executions.list_executions()}
+    assert noise_old["id"] not in survivors  # aged silent success: purged
+    assert noise_recent["id"] in survivors  # recent silent success: dedupe window protected
+    assert delivered_old["id"] in survivors  # a push reached the user: kept
+    assert failed["id"] in survivors  # incident forensic: kept
