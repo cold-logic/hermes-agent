@@ -844,9 +844,22 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         adapter = None
         try:
             from gateway.platform_registry import platform_registry
-            # A re-armed plugin import + register() joins its load deadline: run it off the event loop.
-            await self._run_in_executor_with_context(platform_registry.get, platform.value)
-            adapter, requirements_met = await self._create_adapter_off_loop_probed(platform, platform_config)
+            from gateway.run import _async_profile_runtime_scope
+            from hermes_constants import get_default_hermes_root, get_process_hermes_home
+            # Under multiplex, bind the primary profile's runtime scope so plugin lookup,
+            # validate_config(), and adapter_factory() read primary secrets rather than
+            # raising UnscopedSecretError.
+            primary_home = (
+                self._primary_platform_home()
+                if hasattr(self, "_primary_platform_home")
+                else Path(get_default_hermes_root() if self._multiplex_on() else get_process_hermes_home())
+            )
+            scope = (_async_profile_runtime_scope(primary_home) if self._multiplex_on()
+                     else contextlib.nullcontext())
+            async with scope:
+                # A re-armed plugin import + register() joins its load deadline: run it off the event loop.
+                await self._run_in_executor_with_context(platform_registry.get, platform.value)
+                adapter, requirements_met = await self._create_adapter_off_loop_probed(platform, platform_config)
             if self._failed_platforms.get(platform) is not info or info.get("paused"):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 if adapter is not None:
                     await _dispose_unused_adapter(adapter)
