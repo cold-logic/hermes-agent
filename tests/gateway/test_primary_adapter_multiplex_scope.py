@@ -77,6 +77,7 @@ class _FakeRunner(GatewayPlatformReconcileMixin, GatewayAdapterLifecycleMixin):
         pass
 
     async def _connect_adapter_with_timeout(self, adapter, platform, **kwargs) -> bool:
+        self.connect_secret = ss.get_secret("TEST_PRIMARY_TOKEN") if self._multiplex else None
         return True
 
     async def _install_reconnected_adapter(self, platform, adapter) -> None:
@@ -180,6 +181,7 @@ def test_reconnect_failed_platform_binds_primary_secret_scope_in_multiplex(
     asyncio.run(runner._reconnect_failed_platform(plat, now=1.0))
 
     assert observed == [("validate", "from-primary-dotenv"), ("factory", "from-primary-dotenv")]
+    assert runner.connect_secret == "from-primary-dotenv"
     assert runner.reconnected[0] is plat
     assert runner.reconnected[1].token == "from-primary-dotenv"
     assert ss.current_secret_scope() is None

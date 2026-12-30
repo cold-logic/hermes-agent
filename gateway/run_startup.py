@@ -1260,7 +1260,12 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
                 p.value, platform_state="connecting", error_code=None, error_message=None,
             )
             try:
-                ok = await self._connect_initial_adapter_with_timeout(adp, p)
+                from contextlib import nullcontext
+                from gateway.run import _async_profile_runtime_scope
+                scope = (_async_profile_runtime_scope(self._primary_platform_home()) if self._multiplex_on()
+                         else nullcontext())
+                async with scope:
+                    ok = await self._connect_initial_adapter_with_timeout(adp, p)
             except Exception as _exc:
                 return (p, adp, p_cfg, "exception", _exc)
             return (p, adp, p_cfg, "ok" if ok else "failed", None)

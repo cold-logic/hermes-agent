@@ -882,7 +882,9 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             carry_inbound_dedup(info.get("predecessor"), adapter)
             self._wire_adapter_handlers(adapter)
             # is_reconnect keeps the server-side update queue so offline-period messages are delivered.
-            success = await self._connect_adapter_with_timeout(adapter, platform, is_reconnect=True)
+            async with (_async_profile_runtime_scope(primary_home) if self._multiplex_on()
+                        else contextlib.nullcontext()):
+                success = await self._connect_adapter_with_timeout(adapter, platform, is_reconnect=True)
             if self._failed_platforms.get(platform) is not info or info.get("paused"):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 # The slot was retired, paused, or rebuilt while this attempt connected:
                 # what this older attempt built is discarded, never published over its replacement.
