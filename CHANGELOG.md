@@ -10,6 +10,70 @@ Each entry records the date, merge commit, upstream sync point, conflicts
 encountered, fork-specific changes verified, and deployment impact.
 
 ---
+## 2026-12-30 — sync to upstream `5b2b5712` (`v1.1.2`); fold `94986fe5`, fix primary-adapter multiplex secret scope
+
+- **Merge commit**: `aebeea2dc25f82383ce0147660eff1efeb623419` — "Merge upstream/main into fork (2026-12-29 sync)"
+- **Follow-up fixes**:
+  - `b2b59dbf9ad9db04dda967e967318a9ccf420aab` — "fix(gateway): bind primary profile runtime scope for primary adapter creation in multiplex mode"
+  - `8a65f20b43190ed4d6b496012785e0817c381fb5` — "fix(gateway): bind primary profile runtime scope during primary adapter connect in multiplex mode"
+- **Local commit folded in**: `94986fe5d17e23b35cf9c01f0514767ae481c835` — "cron: stratified retention — silent successes age out on a clock, not the flat cap" (`NOISE_RETENTION_HOURS = 12`)
+- **Upstream HEAD**: `5b2b57121b7137be4652669353c03e3dfacb1f6a` — "test(compaction): prune redundant test_should_compress_bool_shim_unchanged"
+- **Upstream release**: **`v1.1.2`** (`e143806669d1f8ae13c5d965afc4959afe017f7a`, `pyproject.toml` version `1.0.6`, distance `3773` to `8a65f20b`).
+- **Commits merged**: 9,593 since `94986fe5`; behind `9,593 → 0`, 47 ahead after merge + two scope fixes.
+- **Image ID**: `sha256:8446730d2e58c8f1e618218bdf49a45f6c7b96fb410d726635dbeb2da9c54cbb` (**local-only, GHCR push skipped by user**; tagged locally as `hermes-agent-fork-test:latest` and `ghcr.io/cold-logic/hermes-agent:latest`).
+- **Running version**: `Hermes Agent v1.0.6+3773 (2026.12.30) · upstream 8a65f20b`
+- **Pushed**: `jj git push --bookmark main`; `origin/main` updated through `8a65f20b4319` + this changelog commit.
+
+### Conflicts
+
+**Zero textual conflicts** (`jj resolve --list` empty). Expected `main` bookmark
+conflict (`8fed13f4` vs `5b2b5712`) resolved to `94986fe5` prior to merge, then advanced
+to `aebeea2dc25f`. Merge tree vs `upstream/main` contained exactly the 14 expected
+fork-payload/test files (2,243 insertions, 16 deletions).
+
+### Post-merge fix (multiplex primary-adapter secret scope)
+
+When a second profile (`/opt/data/profiles/blood-spine-mcp`) enabled multiplex mode on
+boot, the volume-side `fluxer-platform` plugin hit `UnscopedSecretError` during
+`validate_config()` (`FLUXER_BOT_TOKEN`) and `connect()` (`FLUXER_VOICE_SUPERVISOR_DISABLED`).
+`_hot_start_primary_platforms()` already entered `_async_profile_runtime_scope(primary_home)`,
+while boot and reconnect missed it:
+
+1. `b2b59dbf` wraps `_prepare_primary_adapter()` (`gateway/run_platform_reconcile.py`)
+   and `_reconnect_failed_platform()` creation (`gateway/run_adapters.py`) in
+   `_async_profile_runtime_scope(primary_home)` when `_multiplex_on()` is True.
+2. `8a65f20b` extends the same scope to `_connect_one_startup()` (`gateway/run_startup.py`)
+   and `_reconnect_failed_platform()` connect (`gateway/run_adapters.py`).
+3. Added `tests/gateway/test_primary_adapter_multiplex_scope.py` (3 passed, `ruff check`
+   clean).
+
+### Validation & invariants
+
+- All fork invariants verified: `VALID_WORKSPACE_KINDS` includes `"jj"`,
+  `HERMES_HOME_MODE=0710`, `_DATA_EXTENSIONS` + contextual `data_text`,
+  `.github/workflows/docker-publish-fork.yml`, upstream `status_cleared_ids`,
+  `NOISE_RETENTION_HOURS = 12`, `/usr/local/bin/jj` first in all `_JJ_CANDIDATES`/`_JJ2`,
+  whole-branch squash, jj verbs.
+- Fork pytest suites (`test_kanban_jj_workspace.py`,
+  `test_lifecycle_guard_interpreter_mentions.py`, `test_execution_ledger.py`):
+  **46 passed, 0 failed**.
+- Broader `tests/hermes_cli/test_kanban*.py` + `tests/cron/test_lifecycle_guard*.py`:
+  **945 passed, 4 skipped, 9 failed** (all 9 are untouched upstream
+  `kanban_db_dispatch.py:2487` systemd-scope check under the host test runner).
+- Multiplex scope suite (`test_primary_adapter_multiplex_scope.py`): **3 passed**.
+- Existing gateway multiplex tests (`test_adapter_startup_secret_scope.py`,
+  `test_multiplex_adapter_registry.py`, `test_multiplex_hot_serve.py`): **61 passed**.
+
+### Deployment impact
+
+- Rebuilt `hermes-hermes:latest` (`sha256:8615acf6fddf`, 7.57 GB) and recreated `hermes`
+  only (`nowledge-mem`, `ollama`, `hermes-browser` untouched and healthy).
+- Verified live: `fluxer`, `telegram`, `discord`, `api_server`, `webhook` all connected
+  with `served_profiles: ['default', 'blood-spine-mcp']`; Webapp `:9119` serving with
+  Basic Auth 302 on loopback/Traefik/Tailscale; s6 clean (`dashboard` down, 6 others up);
+  Overmind 6/6 running; Gatekeeper `C1+C2+C4` active.
+
+---
 ## 2026-12-17 — sync to upstream `54a7413f`; zero textual conflicts, semantic jj repair validated
 
 - **Merge commit**: `6f14c47eefc90dc3aef35b30a89e12c199faab3a` — "Merge upstream/main into fork (2026-12-17 sync)"
